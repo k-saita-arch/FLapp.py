@@ -31,7 +31,6 @@ def get_spreadsheet():
 def load_branch_names():
     try:
         sh = get_spreadsheet()
-        # 「確定シフト」などのシステム用シートは支社選択肢から除外
         return [ws.title for ws in sh.worksheets() if ws.title != CONFIRMED_SHEET_NAME]
     except Exception as e:
         st.error(f"スプレッドシートの接続に失敗しました。Secrets設定と共有権限を確認してください。\n詳細: {e}")
@@ -48,6 +47,7 @@ def load_staff_data(sheet_name):
         if col not in df.columns:
             df[col] = ""
 
+    # 氏名が空の行を除外
     df = df[df["氏名"].astype(str).str.strip() != ""].copy()
 
     inactive_keywords = ["育休", "産休", "休職", "休業", "退職", "休み"]
@@ -59,7 +59,18 @@ def load_staff_data(sheet_name):
 
     df_active = df[df["ステータス"].apply(is_active)].reset_index(drop=True)
     df_inactive = df[~df["ステータス"].apply(is_active)].reset_index(drop=True)
-    return df_active, df_inactive
+    return df, df_active, df_inactive
+
+def save_staff_data(sheet_name, df_updated):
+    sh = get_spreadsheet()
+    ws = sh.worksheet(sheet_name)
+    df_save = df_updated.fillna("").copy()
+    # 氏名が空の行を除外
+    if "氏名" in df_save.columns:
+        df_save = df_save[df_save["氏名"].astype(str).str.strip() != ""]
+    data = [df_save.columns.tolist()] + df_save.astype(str).values.tolist()
+    ws.clear()
+    ws.update("A1", data)
 
 def ensure_confirmed_sheet():
     sh = get_spreadsheet()
@@ -82,14 +93,18 @@ def save_confirmed_shift(year, month, branch_name, staff_list, shift_dict):
     ym_str = f"{year}-{month:02d}"
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    # 既存データを取得し、同じ「年月」×「支社」の行を除外して上書き
+    # 保存対象の氏名セット（区分を分けて保存したときに、別区分の保存済みデータを消さないため）
+    target_names = {s["name"] for s in staff_list}
+
     all_values = ws.get_all_values()
     header = ["年月", "支社", "日付", "氏名", "区分", "シフト", "更新日時"]
     kept_rows = []
     if len(all_values) > 1:
         for row in all_values[1:]:
-            if len(row) >= 2 and not (row[0] == ym_str and row[1] == branch_name):
-                kept_rows.append(row)
+            if len(row) >= 4:
+                is_same_target = (row[0] == ym_str and row[1] == branch_name and row[3] in target_names)
+                if not is_same_target:
+                    kept_rows.append(row)
 
     days_in_month = calendar.monthrange(year, month)[1]
     new_rows = []
@@ -131,6 +146,9 @@ def parse_csv_set(val):
 def is_true(val):
     return str(val).strip().upper() in ["TRUE", "1", "YES", "○", "可", "有"]
 
+def is_syain(kubun_str):
+    return "社員" in str(kubun_str)
+
 def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
     days_in_month = calendar.monthrange(year, month)[1]
     days = list(range(1, days_in_month + 1))
@@ -142,7 +160,7 @@ def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
         try:
             target_off = int(row["公休数"])
         except Exception:
-            target_off = 9 if kubun == "社員" else 15
+            target_off = 9 if is_syain(kubun) else 15
         roles = parse_csv_set(row["役割"])
         customers = parse_csv_set(row["担当顧客"])
         customers.discard("共通")
@@ -165,6 +183,11 @@ def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
     for s in staff_list:
         for c in s["customers"]:
             customer_members.setdefault(c, []).append(s["name"])
+
+    # 対象グループ内に「社員」「指示者」「作成責任者」がいる場合のみ、その制約をチェックする
+    has_syain = sum(1 for s in staff_list if is_syain(s["kubun"]))
+    has_shiji = any("指示者" in s["roles"] for s in staff_list)
+    has_sakusei = any("作成責任者" in s["roles"] for s in staff_list)
 
     best_shift = None
     best_score = -10**9
@@ -235,13 +258,20 @@ def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
         score = 0
         for d in days:
             working = [s for s in staff_list if shift[s["name"]][d] in ["出", "遅", "希出", "休出"]]
-            syain_work = sum(1 for s in working if s["kubun"] == "社員")
-            if syain_work < 2:
-                score -= 50 * (2 - syain_work)
-            if not any("指示者" in s["roles"] for s in working):
+            if has_syain >= 2:
+                syain_work = sum(1 for s in working if is_syain(s["kubun"]))
+                if syain_work < 2:
+                    score -= 50 * (2 - syain_work)
+            elif has_syain == 1:
+                syain_work = sum(1 for s in working if is_syain(s["kubun"]))
+                if syain_work < 1:
+                    score -= 50
+
+            if has_shiji and not any("指示者" in s["roles"] for s in working):
                 score -= 40
-            if not any("作成責任者" in s["roles"] for s in working):
+            if has_sakusei and not any("作成責任者" in s["roles"] for s in working):
                 score -= 40
+
             working_names = {s["name"] for s in working}
             for cust, members in customer_members.items():
                 if len(members) >= 2 and not any(m in working_names for m in members):
@@ -269,7 +299,7 @@ def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
 # ==========================================
 # Excel出力処理
 # ==========================================
-def export_to_excel(year, month, branch_name, staff_list, shift, tomobiki_days):
+def export_to_excel(year, month, branch_name, staff_list, shift, tomobiki_days, label_suffix=""):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = f"{year}年{month}月シフト"
@@ -290,8 +320,11 @@ def export_to_excel(year, month, branch_name, staff_list, shift, tomobiki_days):
     align_c = Alignment(horizontal="center", vertical="center", wrap_text=True)
     align_l = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
+    title_text = f"{branch_name} {year}年{month}月 シフト表"
+    if label_suffix:
+        title_text += f"（{label_suffix}）"
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=days_in_month + 4)
-    title_cell = ws.cell(row=1, column=1, value=f"{branch_name} {year}年{month}月 シフト表")
+    title_cell = ws.cell(row=1, column=1, value=title_text)
     title_cell.font = Font(bold=True, name="Meiryo UI", size=14)
     title_cell.alignment = align_l
 
@@ -375,7 +408,7 @@ def export_to_excel(year, month, branch_name, staff_list, shift, tomobiki_days):
             ws.cell(row=r, column=c).border = Border(left=thin, right=right_side, top=thin, bottom=thin)
 
     ws.column_dimensions["A"].width = 12
-    ws.column_dimensions["B"].width = 8
+    ws.column_dimensions["B"].width = 14
     ws.column_dimensions["C"].width = 6
     for i in range(days_in_month):
         ws.column_dimensions[get_column_letter(4 + i)].width = 4.2
@@ -413,13 +446,53 @@ if menu == "① シフト作成（支社用）":
     with col3:
         target_month = st.number_input("月", min_value=1, max_value=12, value=datetime.date.today().month)
 
-    staff_active, staff_inactive = load_staff_data(selected_branch)
+    df_all_staff, staff_active_all, staff_inactive = load_staff_data(selected_branch)
 
-    st.subheader(f"対象スタッフ一覧（稼働: {len(staff_active)}名 / 育休・休職除外: {len(staff_inactive)}名）")
+    # アプリ上で対象スタッフを直接編集・保存できる機能
+    with st.expander("対象スタッフ一覧を確認・編集（スプレッドシートへ直接保存）"):
+        st.caption("※セルを直接編集・行の追加/削除ができます。変更後は下の「スタッフ一覧をスプレッドシートに保存」を押してください。")
+        edited_staff_df = st.data_editor(
+            df_all_staff,
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"staff_editor_{selected_branch}",
+        )
+        if st.button("スタッフ一覧をスプレッドシートに保存"):
+            with st.spinner("スプレッドシートを更新しています..."):
+                save_staff_data(selected_branch, edited_staff_df)
+            st.success("スタッフ一覧を保存しました！再読み込みして反映します。")
+            st.rerun()
+
+    # 区分フィルター（社員（業務）/ パート（業務）/ 社員（事務）/ パート（事務）など）
+    available_kubuns = sorted(
+        [str(k).strip() for k in staff_active_all["区分"].unique() if str(k).strip() != ""]
+    )
+    if not available_kubuns:
+        available_kubuns = ["未設定"]
+
+    st.subheader("シフト作成の対象区分を選択")
+    st.caption("名古屋支社など人数が少ない支社は、すべての区分を選択したまま作成できます。分けたい場合は不要な区分を外してください。")
+    selected_kubuns = st.multiselect(
+        "今回シフトを作成する区分",
+        options=available_kubuns,
+        default=available_kubuns,
+        key=f"kubun_sel_{selected_branch}",
+    )
+
+    staff_active = staff_active_all[
+        staff_active_all["区分"].astype(str).str.strip().isin(selected_kubuns)
+    ].reset_index(drop=True)
+
+    st.write(f"**今回の作成対象：{len(staff_active)}名**（稼働全体: {len(staff_active_all)}名 / 育休・休職除外: {len(staff_inactive)}名）")
     st.dataframe(staff_active, use_container_width=True)
+
     if len(staff_inactive) > 0:
         with st.expander("除外されたスタッフ（育休・休職など）を確認"):
-            st.dataframe(staff_inactive[["氏名", "ステータス", "勤務条件"]], use_container_width=True)
+            st.dataframe(staff_inactive[["氏名", "ステータス", "区分", "勤務条件"]], use_container_width=True)
+
+    if staff_active.empty:
+        st.warning("対象のスタッフがいません。上の「今回シフトを作成する区分」を1つ以上選択してください。")
+        st.stop()
 
     days_in_month = calendar.monthrange(target_year, target_month)[1]
     days = list(range(1, days_in_month + 1))
@@ -438,7 +511,8 @@ if menu == "① シフト作成（支社用）":
         mark = "友" if d in tomobiki_days else ""
         day_labels[d] = f"{d}({wd}){mark}"
 
-    cal_key = f"pre_cal_{selected_branch}_{target_year}_{target_month}"
+    kubun_sig = "_".join(sorted(selected_kubuns))
+    cal_key = f"pre_cal_{selected_branch}_{target_year}_{target_month}_{kubun_sig}"
     active_names = staff_active["氏名"].astype(str).str.strip().tolist()
 
     if (
@@ -491,11 +565,12 @@ if menu == "① シフト作成（支社用）":
             st.session_state.generated_shift = shift
             st.session_state.generated_staff_list = staff_list
             st.session_state.generated_score = score
-            st.session_state.generated_meta = (selected_branch, target_year, target_month, list(tomobiki_days))
+            st.session_state.generated_meta = (selected_branch, target_year, target_month, list(tomobiki_days), kubun_sig)
 
     if (
         "generated_shift" in st.session_state
-        and st.session_state.get("generated_meta", (None, None, None, None))[:3] == (selected_branch, target_year, target_month)
+        and st.session_state.get("generated_meta", (None, None, None, None, None))[:3] == (selected_branch, target_year, target_month)
+        and st.session_state.generated_meta[4] == kubun_sig
     ):
         shift = st.session_state.generated_shift
         staff_list = st.session_state.generated_staff_list
@@ -521,13 +596,14 @@ if menu == "① シフト作成（支社用）":
             if st.button("このシフトを確定・スプレッドシートへ保存", type="primary"):
                 with st.spinner("スプレッドシートへ保存しています..."):
                     save_confirmed_shift(target_year, target_month, selected_branch, staff_list, shift)
-                st.success(f"「{selected_branch}（{target_year}年{target_month}月）」を確定シフトとして保存しました！労務確認画面にも反映されています。")
+                st.success(f"「{selected_branch}（{target_year}年{target_month}月）」の対象区分を確定シフトとして保存しました！別区分の保存済みデータは保持されます。")
         with c2:
-            excel_file = export_to_excel(target_year, target_month, selected_branch, staff_list, shift, tomo_saved)
+            excel_label = "全員" if len(selected_kubuns) == len(available_kubuns) else "・".join(selected_kubuns)
+            excel_file = export_to_excel(target_year, target_month, selected_branch, staff_list, shift, tomo_saved, label_suffix=excel_label)
             st.download_button(
                 label="Excel形式でダウンロード",
                 data=excel_file,
-                file_name=f"シフト_{selected_branch}_{target_year}年{target_month}月.xlsx",
+                file_name=f"シフト_{selected_branch}_{excel_label}_{target_year}年{target_month}月.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
@@ -553,10 +629,13 @@ elif menu == "② 確定シフト（修正・休出入力）":
     if df_target.empty:
         st.info("この支社・年月の確定シフトはまだ保存されていません。「① シフト作成」画面からシフトを確定・保存してください。")
     else:
+        conf_kubuns = sorted([str(k).strip() for k in df_target["区分"].unique() if str(k).strip() != ""])
+        sel_conf_kubuns = st.multiselect("表示する区分で絞り込み", options=conf_kubuns, default=conf_kubuns, key="conf_kubun_filter")
+        df_target = df_target[df_target["区分"].astype(str).str.strip().isin(sel_conf_kubuns)].copy()
+
         days_in_month = calendar.monthrange(target_year, target_month)[1]
         days = list(range(1, days_in_month + 1))
 
-        # 画面表示用の表を作成
         staff_order = []
         staff_kubun = {}
         pivot = {}
@@ -599,10 +678,9 @@ elif menu == "② 確定シフト（修正・休出入力）":
             column_config=col_cfg,
             hide_index=True,
             use_container_width=True,
-            key=f"conf_editor_{selected_branch}_{ym_str}",
+            key=f"conf_editor_{selected_branch}_{ym_str}_{'_'.join(sel_conf_kubuns)}",
         )
 
-        # 保存用の辞書に再変換
         updated_staff_list = []
         updated_shift = {}
         for _, row in edited_conf.iterrows():
@@ -624,7 +702,7 @@ elif menu == "② 確定シフト（修正・休出入力）":
             tomobiki_set = {d for d, r in rokuyo_default.items() if r == "友引"}
             excel_file = export_to_excel(target_year, target_month, selected_branch, updated_staff_list, updated_shift, tomobiki_set)
             st.download_button(
-                label="最新の確定シフトをExcel出力",
+                label="表示中の確定シフトをExcel出力",
                 data=excel_file,
                 file_name=f"確定シフト_{selected_branch}_{target_year}年{target_month}月.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -642,22 +720,26 @@ elif menu == "③ 労務確認（全支社まとめ）":
         st.info("まだ確定シフトのデータがありません。")
         st.stop()
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     ym_options = sorted(df_all["年月"].astype(str).unique().tolist(), reverse=True)
     with col1:
         sel_ym = st.selectbox("対象年月", ym_options)
     branch_options = ["全支社"] + sorted(df_all["支社"].astype(str).unique().tolist())
     with col2:
         sel_branch = st.selectbox("支社で絞り込み", branch_options)
+    kubun_options = ["全区分"] + sorted([str(k).strip() for k in df_all["区分"].unique() if str(k).strip() != ""])
+    with col3:
+        sel_kubun = st.selectbox("区分で絞り込み", kubun_options)
 
     df_ym = df_all[df_all["年月"].astype(str) == sel_ym].copy()
     if sel_branch != "全支社":
         df_ym = df_ym[df_ym["支社"].astype(str) == sel_branch]
+    if sel_kubun != "全区分":
+        df_ym = df_ym[df_ym["区分"].astype(str).str.strip() == sel_kubun]
 
     df_kyushutsu = df_ym[df_ym["シフト"] == "休出"].sort_values(["日付", "支社", "氏名"])
     df_furikyu = df_ym[df_ym["シフト"] == "振休"].sort_values(["日付", "支社", "氏名"])
 
-    # サマリー指標
     m1, m2, m3 = st.columns(3)
     m1.metric("休日出勤（休出）合計", f"{len(df_kyushutsu)} 件")
     m2.metric("振替休日（振休）取得済み", f"{len(df_furikyu)} 件")
@@ -665,7 +747,6 @@ elif menu == "③ 労務確認（全支社まとめ）":
 
     st.divider()
 
-    # 個人別・支社別の集計（振替誘導・応援調整用）
     st.subheader("個人別の休出・振休回数（振替誘導用）")
     if df_kyushutsu.empty and df_furikyu.empty:
         st.success("この期間に「休出」「振休」は登録されていません。")
@@ -686,9 +767,9 @@ elif menu == "③ 労務確認（全支社まとめ）":
 
         csv_data = df_kyushutsu[disp_cols].to_csv(index=False).encode("utf-8-sig")
         st.download_button(
-            label="休出一覽をCSVでダウンロード",
+            label="休出一覧をCSVでダウンロード",
             data=csv_data,
-            file_name=f"休日出勤一覧_{sel_ym}_{sel_branch}.csv",
+            file_name=f"休日出勤一覧_{sel_ym}_{sel_branch}_{sel_kubun}.csv",
             mime="text/csv",
         )
     else:
