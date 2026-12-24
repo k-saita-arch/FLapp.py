@@ -3,3 +3,4 @@ pandas
 openpyxl
 gspread>=6.1.2
 google-auth>=2.23.0,<2.39.0
+lunardate
