@@ -408,4 +408,76 @@ active_names = staff_active["氏名"].astype(str).str.strip().tolist()
 if (
     "pre_cal_key" not in st.session_state
     or st.session_state.pre_cal_key != cal_key
-    or list(st.session_state.pre_cal_df["氏名
+    or list(st.session_state.pre_cal_df["氏名"]) != active_names
+):
+    init_data = {"氏名": active_names}
+    for d in days:
+        init_data[day_labels[d]] = [""] * len(active_names)
+    st.session_state.pre_cal_df = pd.DataFrame(init_data)
+    st.session_state.pre_cal_key = cal_key
+
+# 列の設定（プルダウン化）
+column_config = {
+    "氏名": st.column_config.TextColumn("氏名", disabled=True, width="small")
+}
+for d in days:
+    lbl = day_labels[d]
+    column_config[lbl] = st.column_config.SelectboxColumn(
+        lbl,
+        options=["", "希望休", "有給", "健診", "希出", "遅"],
+        default="",
+        width="small",
+    )
+
+edited_cal = st.data_editor(
+    st.session_state.pre_cal_df,
+    column_config=column_config,
+    hide_index=True,
+    use_container_width=True,
+    key=f"editor_{cal_key}",
+)
+
+# 入力内容を辞書に変換
+pre_schedule = {}
+for _, row in edited_cal.iterrows():
+    name = str(row["氏名"]).strip()
+    for d in days:
+        val = row[day_labels[d]]
+        if pd.notna(val) and str(val).strip() != "":
+            pre_schedule[(name, d)] = str(val).strip()
+
+if st.button("事前予定をすべてクリア"):
+    init_data = {"氏名": active_names}
+    for d in days:
+        init_data[day_labels[d]] = [""] * len(active_names)
+    st.session_state.pre_cal_df = pd.DataFrame(init_data)
+    st.rerun()
+
+# 生成ボタン
+if st.button("シフトを自動生成する", type="primary"):
+    with st.spinner("条件をチェックしながらシフトを作成しています..."):
+        shift, staff_list, score = generate_shift(target_year, target_month, staff_active, pre_schedule, set(tomobiki_days))
+
+    if score == 0:
+        st.success("すべての制約（社員2名以上・指示者/作成責任者確保・顧客重複防止・5連勤以内）を満たすシフトが作成できました！")
+    else:
+        st.warning(f"一部制約を満たせなかった箇所があります（スコア: {score}）。出力されたExcelで微調整してください。")
+
+    # 画面プレビュー
+    preview_rows = []
+    for s in staff_list:
+        row = {"氏名": s["name"], "区分": s["kubun"]}
+        for d in days:
+            val = shift[s["name"]][d]
+            row[f"{d}日"] = "" if val == "出" else val
+        preview_rows.append(row)
+    st.dataframe(pd.DataFrame(preview_rows), use_container_width=True)
+
+    # Excelダウンロード
+    excel_file = export_to_excel(target_year, target_month, selected_branch, staff_list, shift, set(tomobiki_days))
+    st.download_button(
+        label="Excel形式でダウンロード",
+        data=excel_file,
+        file_name=f"シフト_{selected_branch}_{target_year}年{target_month}月.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
