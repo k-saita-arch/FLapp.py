@@ -191,4 +191,221 @@ def generate_shift(year, month, staff_df, pre_schedule, tomobiki_days):
         # 4. 空欄を出勤("出")にする
         for s in staff_list:
             name = s["name"]
-            for d in days
+            for d in days:
+                if shift[name][d] == "":
+                    shift[name][d] = "出"
+
+        # 5. スコアリング（制約チェック）
+        score = 0
+        for d in days:
+            working = [s for s in staff_list if shift[s["name"]][d] in ["出", "遅", "希出"]]
+            # 社員最低2名出勤
+            syain_work = sum(1 for s in working if s["kubun"] == "社員")
+            if syain_work < 2:
+                score -= 50 * (2 - syain_work)
+            # 指示者 最低1名
+            if not any("指示者" in s["roles"] for s in working):
+                score -= 40
+            # 作成責任者 最低1名
+            if not any("作成責任者" in s["roles"] for s in working):
+                score -= 40
+            # 同一顧客の担当者全員同時休み防止
+            working_names = {s["name"] for s in working}
+            for cust, members in customer_members.items():
+                if len(members) >= 2 and not any(m in working_names for m in members):
+                    score -= 30
+
+        # 最大5連勤チェック
+        for s in staff_list:
+            name = s["name"]
+            streak = 0
+            for d in days:
+                if shift[name][d] in ["出", "遅", "希出"]:
+                    streak += 1
+                    if streak >= 6:
+                        score -= 25
+                else:
+                    streak = 0
+
+        if score > best_score:
+            best_score = score
+            best_shift = shift
+            if score == 0:
+                break
+
+    return best_shift, staff_list, best_score
+
+# ==========================================
+# Excel出力処理
+# ==========================================
+def export_to_excel(year, month, branch_name, staff_list, shift, tomobiki_days):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{year}年{month}月シフト"
+
+    days_in_month = calendar.monthrange(year, month)[1]
+    days = list(range(1, days_in_month + 1))
+
+    # スタイル定義
+    thin = Side(style="thin", color="000000")
+    thick = Side(style="medium", color="000000")
+    fill_tomobiki = PatternFill(start_color="D9EAD3", end_color="D9EAD3", fill_type="solid")
+    fill_tomobiki_prev = PatternFill(start_color="EFF7EC", end_color="EFF7EC", fill_type="solid")
+    fill_header = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    fill_off = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
+    fill_late = PatternFill(start_color="DDEBF7", end_color="DDEBF7", fill_type="solid")
+    font_bold = Font(bold=True, name="Meiryo UI", size=10)
+    font_norm = Font(name="Meiryo UI", size=9)
+    align_c = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    align_l = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    # タイトル
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=days_in_month + 4)
+    title_cell = ws.cell(row=1, column=1, value=f"{branch_name} {year}年{month}月 シフト表")
+    title_cell.font = Font(bold=True, name="Meiryo UI", size=14)
+    title_cell.alignment = align_l
+
+    # ヘッダー行 (3行目: 日付, 4行目: 曜日)
+    ws.cell(row=3, column=1, value="氏名").font = font_bold
+    ws.cell(row=3, column=2, value="区分").font = font_bold
+    ws.cell(row=3, column=3, value="公休").font = font_bold
+    for c in range(1, 4):
+        ws.merge_cells(start_row=3, start_column=c, end_row=4, end_column=c)
+        ws.cell(row=3, column=c).fill = fill_header
+        ws.cell(row=3, column=c).alignment = align_c
+
+    for i, d in enumerate(days):
+        col = 4 + i
+        wd = WEEKDAY_MAP[datetime.date(year, month, d).weekday()]
+        c_d = ws.cell(row=3, column=col, value=d)
+        c_w = ws.cell(row=4, column=col, value=wd)
+        c_d.font = font_bold
+        c_w.font = font_norm
+        c_d.alignment = align_c
+        c_w.alignment = align_c
+
+        if d in tomobiki_days:
+            c_d.fill = fill_tomobiki
+            c_w.fill = fill_tomobiki
+        elif (d + 1) in tomobiki_days:
+            c_d.fill = fill_tomobiki_prev
+            c_w.fill = fill_tomobiki_prev
+        else:
+            c_d.fill = fill_header
+            c_w.fill = fill_header
+
+    note_col = 4 + days_in_month
+    ws.merge_cells(start_row=3, start_column=note_col, end_row=4, end_column=note_col)
+    nc = ws.cell(row=3, column=note_col, value="勤務条件・備考")
+    nc.font = font_bold
+    nc.fill = fill_header
+    nc.alignment = align_c
+
+    # スタッフ行 (5行目から上から詰めて出力：パターンA)
+    for idx, s in enumerate(staff_list):
+        r = 5 + idx
+        name = s["name"]
+        ws.cell(row=r, column=1, value=name).font = font_norm
+        ws.cell(row=r, column=1).alignment = align_c
+        ws.cell(row=r, column=2, value=s["kubun"]).font = font_norm
+        ws.cell(row=r, column=2).alignment = align_c
+
+        off_actual = sum(1 for d in days if shift[name][d] in ["休", "希望休", "公休", "健診"])
+        ws.cell(row=r, column=3, value=off_actual).font = font_norm
+        ws.cell(row=r, column=3).alignment = align_c
+
+        for i, d in enumerate(days):
+            col = 4 + i
+            val = shift[name][d]
+            disp = "" if val == "出" else val
+            cell = ws.cell(row=r, column=col, value=disp)
+            cell.font = font_norm
+            cell.alignment = align_c
+
+            if val in ["休", "希望休", "公休", "有給", "健診"]:
+                cell.fill = fill_off
+            elif val == "遅":
+                cell.fill = fill_late
+            elif d in tomobiki_days:
+                cell.fill = fill_tomobiki
+            elif (d + 1) in tomobiki_days:
+                cell.fill = fill_tomobiki_prev
+
+        ws.cell(row=r, column=note_col, value=s["note"]).font = font_norm
+        ws.cell(row=r, column=note_col).alignment = align_l
+
+    # 罫線（24行目まで統一・週区切り太線）
+    max_row = max(24, 4 + len(staff_list))
+    for r in range(3, max_row + 1):
+        for c in range(1, note_col + 1):
+            right_side = thin
+            if 4 <= c < note_col:
+                d_val = c - 3
+                if datetime.date(year, month, d_val).weekday() == 6:  # 日曜の右を太線
+                    right_side = thick
+            ws.cell(row=r, column=c).border = Border(left=thin, right=right_side, top=thin, bottom=thin)
+
+    # 列幅調整
+    ws.column_dimensions["A"].width = 12
+    ws.column_dimensions["B"].width = 8
+    ws.column_dimensions["C"].width = 6
+    for i in range(days_in_month):
+        ws.column_dimensions[get_column_letter(4 + i)].width = 4.2
+    ws.column_dimensions[get_column_letter(note_col)].width = 24
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
+
+# ==========================================
+# メイン画面UI
+# ==========================================
+branches = load_branch_names()
+if not branches:
+    st.stop()
+
+col1, col2, col3 = st.columns(3)
+with col1:
+    selected_branch = st.selectbox("支社（シート名）を選択", branches)
+with col2:
+    target_year = st.number_input("年", min_value=2025, max_value=2030, value=datetime.date.today().year)
+with col3:
+    target_month = st.number_input("月", min_value=1, max_value=12, value=datetime.date.today().month)
+
+staff_active, staff_inactive = load_staff_data(selected_branch)
+
+st.subheader(f"対象スタッフ一覧（稼働: {len(staff_active)}名 / 育休・休職除外: {len(staff_inactive)}名）")
+st.dataframe(staff_active, use_container_width=True)
+if len(staff_inactive) > 0:
+    with st.expander("除外されたスタッフ（育休・休職など）を確認"):
+        st.dataframe(staff_inactive[["氏名", "ステータス", "勤務条件"]], use_container_width=True)
+
+days_in_month = calendar.monthrange(target_year, target_month)[1]
+days = list(range(1, days_in_month + 1))
+
+# 友引日の指定
+st.subheader("友引の日を指定")
+rokuyo_default = get_rokuyo_list(target_year, target_month)
+default_tomobiki = [d for d, r in rokuyo_default.items() if r == "友引"]
+tomobiki_days = st.multiselect("友引の日（薄緑で色分けされます）", days, default=default_tomobiki)
+
+# 事前予定入力（カレンダー式・表エディタ）
+st.subheader("事前予定入力（カレンダー式）")
+st.caption("各マスをクリックして、「希望休」「有給」「健診」「希出」「遅」を選択できます。空欄のままにすると自動割り当てになります。")
+
+# 日付ラベル（例: "1(火)"）を作成
+day_labels = {}
+for d in days:
+    wd = WEEKDAY_MAP[datetime.date(target_year, target_month, d).weekday()]
+    mark = "友" if d in tomobiki_days else ""
+    day_labels[d] = f"{d}({wd}){mark}"
+
+# 支社・年月が変わったときにカレンダー表を初期化
+cal_key = f"pre_cal_{selected_branch}_{target_year}_{target_month}"
+active_names = staff_active["氏名"].astype(str).str.strip().tolist()
+
+if (
+    "pre_cal_key" not in st.session_state
+    or st.session_state.pre_cal_key != cal_key
+    or list(st.session_state.pre_cal_df["氏名
