@@ -8,6 +8,7 @@ import calendar
 import io
 import random
 import gspread
+from lunardate import LunarDate
 
 # ==========================================
 # 設定：スプレッドシートID
@@ -63,18 +64,17 @@ def load_staff_data(sheet_name):
     return df_active, df_inactive
 
 # ==========================================
-# 六曜の簡易計算
+# 六曜の正確な計算（旧暦変換）
 # ==========================================
 def get_rokuyo_list(year, month):
     rokuyo_names = ["大安", "赤口", "先勝", "友引", "先負", "仏滅"]
     days_in_month = calendar.monthrange(year, month)[1]
-    base_date = datetime.date(2026, 1, 1)
-    base_idx = 4  # 2026/1/1 を仮基準
     res = {}
     for d in range(1, days_in_month + 1):
-        curr = datetime.date(year, month, d)
-        diff = (curr - base_date).days
-        res[d] = rokuyo_names[(base_idx + diff) % 6]
+        lunar = LunarDate.fromSolarDate(year, month, d)
+        # (旧暦の月 + 旧暦の日) を 6 で割った余りから算出
+        idx = (lunar.month + lunar.day) % 6
+        res[d] = rokuyo_names[idx]
     return res
 
 # ==========================================
